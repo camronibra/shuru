@@ -18,6 +18,7 @@ exports   = "exports"    # corpus snapshots (JSONL)
 reports   = "reports"    # corpus statistics
 backups   = "backups"    # database snapshots
 labelling = "labelling"  # hand-labelling sheets
+imports   = "imports"    # datasets pulled in by `shuru find`, read by `shuru ingest`
 
 [logging]
 level = "INFO"

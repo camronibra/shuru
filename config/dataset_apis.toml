@@ -1,0 +1,149 @@
+# Open dataset catalogues that `shuru find` can search.
+#
+# Each [[api]] block is one search API. To add another, copy a block, point `url` at
+# its search endpoint and tell shuru where the fields are in its JSON answer. No code
+# needed. Your own additions can go in dataset_apis.local.toml (gitignored); a block
+# there with the same name replaces the one here.
+#
+#   name         short id, used on the command line (`shuru find dari --api zenodo`)
+#   description  one line shown in the menu
+#   url          the search request. Placeholders: {query} (URL-encoded search words),
+#                {page}, {offset}, {page_size}
+#   web          optional: the same search on the website, for "open in browser"
+#   pagination   how to get the next page:
+#                  "page"   the url has {page} (first page is `first_page`)
+#                  "offset" the url has {offset}
+#                  "link"   the API sends the next page's URL in a `Link: rel="next"` header
+#                  "local"  the url returns everything; shuru filters and pages it itself
+#                  "none"   one page only
+#   page_size    results per page (some APIs fix this themselves; match it)
+#   results      where the list of results is in the JSON, as a dotted path
+#                ("" = the answer is the list itself)
+#   total        optional dotted path to the total number of results
+#   size_unit    "bytes" if the size field is a number of bytes, else ""
+#   importer     optional: built-in code that can pull text from this API straight into
+#                the corpus ("huggingface" or "commonvoice"), or download the dataset
+#                files after you log in ("mozilla"). Without one, the menu
+#                offers to open the dataset page so you can download it yourself.
+#   headers      optional HTTP headers. "{env:NAME}" is replaced by an environment
+#                variable; a header whose variable is unset is left out, so a token
+#                is used only if you set one.
+#   enabled      false to keep the block but not search it
+#
+# [api.fields] says where each piece of a result lives, as a dotted path
+# ("cardData.license"). "a|b" means "a, or b if a is empty". A value containing {...}
+# is a template filled from the result ("https://example.org/d/{id}"). A value starting
+# with "=" is fixed text ("=CC0-1.0").
+# Fields: id, title, description, languages, licence, size, task, formats, updated, link.
+
+[[api]]
+name = "huggingface"
+description = "Hugging Face Hub: datasets of every kind, text can be imported directly"
+url = "https://huggingface.co/api/datasets?search={query}&limit={page_size}&full=true"
+web = "https://huggingface.co/datasets?search={query}"
+pagination = "link"
+page_size = 20
+results = ""
+importer = "huggingface"
+# Only needed for gated datasets (accept their terms on the website first).
+headers = { Authorization = "Bearer {env:HF_TOKEN}" }
+
+[api.fields]
+id = "id"
+title = "cardData.pretty_name|id"
+description = "description"
+languages = "cardData.language"
+licence = "cardData.license_name|cardData.license"
+size = "cardData.size_categories"
+task = "cardData.task_categories"
+updated = "lastModified"
+link = "https://huggingface.co/datasets/{id}"
+
+# The same Hub, searched by language code instead of by words: type "prs" or "fa".
+# Text search matches names ("dari" also finds "darija"); a language tag does not.
+[[api]]
+name = "hf-language"
+description = "Hugging Face Hub by language code (type a code such as prs, fa, ps)"
+url = "https://huggingface.co/api/datasets?filter=language:{query}&limit={page_size}&full=true"
+web = "https://huggingface.co/datasets?language=language:{query}"
+pagination = "link"
+page_size = 20
+results = ""
+importer = "huggingface"
+headers = { Authorization = "Bearer {env:HF_TOKEN}" }
+
+[api.fields]
+id = "id"
+title = "cardData.pretty_name|id"
+description = "description"
+languages = "cardData.language"
+licence = "cardData.license_name|cardData.license"
+size = "cardData.size_categories"
+task = "cardData.task_categories"
+updated = "lastModified"
+link = "https://huggingface.co/datasets/{id}"
+
+[[api]]
+name = "mozilla"
+description = "Mozilla Data Collective: Common Voice releases and community corpora"
+url = "https://mozilladatacollective.com/api/datasets?q={query}&page={page}"
+web = "https://mozilladatacollective.com/datasets?q={query}"
+pagination = "page"
+page_size = 24          # fixed by the API
+first_page = 1
+results = "items"
+total = "total"
+size_unit = "bytes"
+importer = "mozilla"      # download, after logging in from the menu (option 5)
+
+[api.fields]
+id = "id"
+title = "name"
+description = "shortDescription|longDescription"
+languages = "locale"
+licence = "licenseAbbreviation|license"
+size = "sizeBytes"
+task = "task"
+formats = "format"
+updated = "createdAt"
+link = "datasetUrl"
+
+[[api]]
+name = "commonvoice"
+description = "Common Voice languages: CC0 sentence lists can be imported directly"
+url = "https://commonvoice.mozilla.org/api/v1/languages"
+web = "https://commonvoice.mozilla.org/en/languages"
+pagination = "local"    # one list of every language; shuru filters it
+page_size = 20
+results = ""
+importer = "commonvoice"
+
+[api.fields]
+id = "name"
+title = "english_name"
+description = "native_name"
+languages = "name"
+licence = "=CC0-1.0 (Common Voice text corpus)"
+task = "=speech recordings and sentences"
+link = "https://commonvoice.mozilla.org/{name}"
+
+[[api]]
+name = "zenodo"
+description = "Zenodo: research datasets with DOIs"
+url = "https://zenodo.org/api/records?q={query}&type=dataset&size={page_size}&page={page}"
+web = "https://zenodo.org/search?q={query}&f=resource_type%3Adataset"
+pagination = "page"
+page_size = 20
+first_page = 1
+results = "hits.hits"
+total = "hits.total"
+
+[api.fields]
+id = "id"
+title = "metadata.title"
+description = "metadata.description"
+languages = "metadata.languages"
+licence = "metadata.license.id"
+task = "metadata.resource_type.title"
+updated = "modified"
+link = "links.self_html"

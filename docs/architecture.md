@@ -34,9 +34,10 @@ records itself in the runs table and exits. There is no daemon.
 | What | Where |
 |---|---|
 | Code, config, docs | this repository |
-| Database, models, exports, reports, backups | the data root: `~/.local/share/shuru` (or `LAB_ROOT`, `/srv/lab` on a server) |
-| Your own sources and feeds | `config/sources.local.toml`, `config/news_feeds.local.toml` (gitignored) |
-| Secrets (`NTFY_TOPIC`) | the environment, or `.env` locally, `/etc/shuru/env` on a server |
+| Database, models, exports, reports, backups, imported datasets | the data root: `~/.local/share/shuru` (or `LAB_ROOT`, `/srv/lab` on a server) |
+| Your own sources, feeds and dataset APIs | `config/*.local.toml` (gitignored) |
+| Secrets (`NTFY_TOPIC`, `MDC_API_KEY`, `HF_TOKEN`) | the environment, or `.env` locally, `/etc/shuru/env` on a server |
+| The Mozilla key saved by `shuru find` | `<data root>/credentials/mdc.json`, owner-only permissions |
 
 Nothing scraped is ever inside the repository. `src/lab/config.py` refuses any data path
 that would resolve outside the data root.
@@ -130,6 +131,35 @@ behind, crawlers wait instead of filling memory.
 The parsing and hashing do run in the crawl threads, so with Python's GIL only one
 of them computes at a time. That is fine: the benchmark shows CPU is under 1% of a
 crawl's time. If it ever was not, this is the spot to change.
+
+## Finding datasets: `shuru find`
+
+Modules: `src/lab/finder/`. Read the package docstring first.
+
+```
+config/dataset_apis.toml ─► Searcher ─► one Hit shape ─► menu: details / open / save
+                             (page, offset,                       │
+                              Link header, local)                 ▼ importer (HF, Common Voice)
+                                         data root/imports/NAME.jsonl + [[source]] kind="file"
+                                                                  │
+                                                                  ▼ shuru ingest (as above)
+```
+
+- **APIs are configuration** (`finder/apis.py`). Each `[[api]]` gives a search URL with
+  `{query}`/`{page}`/`{offset}` placeholders, how it pages (page number, offset, the
+  `Link: rel="next"` header Hugging Face uses, or "local" for a list that is downloaded
+  once and filtered here, like Common Voice's languages) and where each field sits in the
+  JSON (`"cardData.license|cardData.license_name"`, templates, fixed `"=text"`).
+- **Answers are untrusted** (`finder/client.py`, `finder/search.py`). Only http(s), a size
+  cap, timeouts. Every string is stripped of HTML, control characters and bidi overrides
+  before it reaches the terminal, and only http(s) links are handed to the browser.
+- **Importers are code** (`finder/importers.py`), because every service stores text
+  differently: the Hugging Face dataset viewer serves rows 100 at a time; Common Voice's
+  CC0 sentence lists are text files on GitHub. Requests go one at a time with a pause.
+  Short rows are packed, in order, into documents of at least `[clean] min_chars`.
+- **Importing never touches the database.** It writes a JSONL file and a source block
+  (checked by loading it, rolled back if it fails); `shuru ingest` does the rest, so
+  imported text gets the same cleaning, deduplication, provenance and licence tracking.
 
 ## Text processing
 

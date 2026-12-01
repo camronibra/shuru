@@ -21,7 +21,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_SETTINGS_PATH = REPO_ROOT / "config" / "settings.toml"
 MIGRATIONS_DIR = REPO_ROOT / "db" / "migrations"
 
-DIR_NAMES = ("db", "models", "exports", "reports", "backups", "labelling")
+DIR_NAMES = ("db", "models", "exports", "reports", "backups", "labelling", "imports")
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 LOG_FORMATS = ("text", "json")
 

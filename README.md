@@ -2,8 +2,7 @@
 
 *A small data pipeline on a mission: stopping machines from misclassifying "low-resource" languages spoken by millions.*
 
-> The pipeline runs end to end and is tested, but it can't read from dataset APIs yet, and the Raspberry Pi
-> benchmark is still to do.
+> The pipeline runs end to end and is tested. The Raspberry Pi benchmark is still to do.
 
 Language tools get Dari wrong all the time. Usually they just call it Persian (Farsi).
 Dari is spoken by millions of people in Afghanistan, and it's close to Iranian Persian,
@@ -33,6 +32,9 @@ git clone https://github.com/camronibra/shuru && cd shuru
 make sync     # install dependencies
 make demo     # run everything once on made-up data
 ```
+
+No `make` (on Windows, say)? Each target is one `uv` command; look it up in the
+`Makefile`, e.g. `uv sync --locked` and `uv run python scripts/demo.py`.
 
 The demo makes eight fake news sites full of random Persian-script words, serves them on
 your own machine, and runs every command in turn: crawl, crawl again (nothing new the
@@ -74,6 +76,41 @@ uv run shuru train         # train and compare against two simple baselines
 uv run shuru score         # label every document with the model
 uv run shuru export --model-label prs --min-confidence 0.9
 ```
+
+## Finding open datasets
+
+`shuru find` opens a menu in the terminal for searching open dataset catalogues the way
+you'd use a search box on the web:
+
+```
+uv run shuru find                 # the menu: search, browse pages, details, save, import
+uv run shuru find dari            # one search across every catalogue, printed
+uv run shuru find prs --api hf-language --json
+```
+
+Out of the box it searches Hugging Face (by words, or by language code with
+`hf-language`), Mozilla Data Collective (which hosts Common Voice and community corpora),
+Common Voice's language list, and Zenodo. From a result you can open its page in the
+browser, save it to a list, or, for Hugging Face and Common Voice, import its text
+straight into the corpus. An import writes a JSON Lines file to the data folder and adds a
+`kind = "file"` source to `config/sources.local.toml`, licence included; then
+`uv run shuru ingest --source NAME` cleans and stores it like any other source.
+
+Mozilla Data Collective downloads need an account. Choose **5 Mozilla Data Collective
+login** in the menu and paste your API key (it isn't shown while you type). The menu
+prints the links: the sign-up page if you have no account yet, and the page where you
+create a key; type `o` to open the key page in your browser. The key is checked, then kept in
+the data folder, outside the repository; `MDC_API_KEY` in the environment or `.env` works
+too. After that, a Mozilla result offers to download the dataset. Accept its terms on its
+web page first (Download, then "API / Python access"); the API can't do that part.
+
+Adding another catalogue doesn't need code: copy a block in
+[config/dataset_apis.toml](config/dataset_apis.toml) into `config/dataset_apis.local.toml`,
+point it at the API's search URL and say where the title, licence and so on are in its
+JSON answer. Tokens for gated datasets come from environment variables (`HF_TOKEN`), never
+from the file.
+
+## Headlines and hand labels
 
 For headlines, put feeds from *different* outlets in `config/news_feeds.local.toml` and run
 `uv run shuru news`. `shuru label export` writes the least certain headlines to a
@@ -153,8 +190,10 @@ the git tag `friendlyscraper-prototype`.
 
 ## What it can't do (yet)
 
-- Read from dataset APIs. Right now a dataset has to be downloaded and turned into a
-  JSON Lines file first.
+- Import from every catalogue. `shuru find` searches any API you configure, but only
+  Hugging Face and Common Voice text go straight into the corpus. Mozilla Data Collective
+  files are downloaded for you after logging in, but unpacking them into JSON Lines is
+  still up to you, since every dataset is laid out differently.
 - Handle sites that only build their pages with JavaScript. Those need an RSS feed or a
   sitemap.
 - Act as a general language detector. It only separates the labels you train it on, and

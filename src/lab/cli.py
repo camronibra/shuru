@@ -12,10 +12,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sqlite3
 import sys
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from lab import __version__
@@ -25,6 +26,10 @@ from lab.corpus import store
 from lab.corpus.export import export_corpus
 from lab.corpus.stats import corpus_stats, format_stats, write_report
 from lab.db import DatabaseError, connect, dump_schema, file_size_mb, migrate, open_database
+from lab.finder.apis import load_apis
+from lab.finder.client import ApiClient, ApiError
+from lab.finder.menu import FinderMenu, hit_lines
+from lab.finder.search import Searcher
 from lab.health.collect import read_meminfo, run_health
 from lab.ingest.fetch import Fetcher
 from lab.ingest.job import make_hasher, run_ingest
@@ -107,42 +112,44 @@ def cmd_sources(args: argparse.Namespace, settings: Settings) -> int:
 
 
 def cmd_runs(args: argparse.Namespace, settings: Settings) -> int:
-    conn = connect(settings.paths.db_file, read_only=True)
-    if args.id is not None:
-        row = conn.execute("SELECT * FROM runs WHERE id = ?", (args.id,)).fetchone()
-        if row is None:
-            print(f"no run with id {args.id}", file=sys.stderr)
-            return EXIT_ERROR
-        print(
-            f"run {row['id']}: {row['job']} {row['status']} started {row['started_at']} "
-            f"took {row['duration_s']}s"
-        )
-        if row["error"]:
-            print(f"error: {row['error']}")
-        metrics = json.loads(row["metrics"])
-        timings = {k: v for k, v in metrics.items() if k.startswith("t_") and k.endswith("_s")}
-        for key, value in sorted(metrics.items()):
-            if key not in timings:
-                print(f"  {key:<24}{value}")
-        if timings:
-            total = sum(timings.values()) or 1.0
-            print("  time per step (summed over threads):")
-            for key, value in sorted(timings.items(), key=lambda item: -item[1]):
-                print(f"    {key[2:-2]:<18}{value:>10.3f}s {value / total:>7.1%}")
+    with closing(connect(settings.paths.db_file, read_only=True)) as conn:
+        if args.id is not None:
+            row = conn.execute("SELECT * FROM runs WHERE id = ?", (args.id,)).fetchone()
+            if row is None:
+                print(f"no run with id {args.id}", file=sys.stderr)
+                return EXIT_ERROR
+            print(
+                f"run {row['id']}: {row['job']} {row['status']} started {row['started_at']} "
+                f"took {row['duration_s']}s"
+            )
+            if row["error"]:
+                print(f"error: {row['error']}")
+            metrics = json.loads(row["metrics"])
+            timings = {k: v for k, v in metrics.items() if k.startswith("t_") and k.endswith("_s")}
+            for key, value in sorted(metrics.items()):
+                if key not in timings:
+                    print(f"  {key:<24}{value}")
+            if timings:
+                total = sum(timings.values()) or 1.0
+                print("  time per step (summed over threads):")
+                for key, value in sorted(timings.items(), key=lambda item: -item[1]):
+                    print(f"    {key[2:-2]:<18}{value:>10.3f}s {value / total:>7.1%}")
+            return 0
+        print(f"{'id':>5}  {'job':<9}{'status':<8}{'started (UTC)':<22}{'seconds':>9}  summary")
+        for row in recent_runs(conn, args.limit):
+            metrics = json.loads(row["metrics"])
+            counters = " ".join(
+                f"{key}={value}"
+                for key, value in sorted(metrics.items())
+                if not key.startswith("t_")
+            )
+            summary = row["error"] or counters
+            duration = "" if row["duration_s"] is None else f"{row['duration_s']:.1f}"
+            print(
+                f"{row['id']:>5}  {row['job']:<9}{row['status']:<8}{row['started_at']:<22}"
+                f"{duration:>9}  {summary[:110]}"
+            )
         return 0
-    print(f"{'id':>5}  {'job':<9}{'status':<8}{'started (UTC)':<22}{'seconds':>9}  summary")
-    for row in recent_runs(conn, args.limit):
-        metrics = json.loads(row["metrics"])
-        counters = " ".join(
-            f"{key}={value}" for key, value in sorted(metrics.items()) if not key.startswith("t_")
-        )
-        summary = row["error"] or counters
-        duration = "" if row["duration_s"] is None else f"{row['duration_s']:.1f}"
-        print(
-            f"{row['id']:>5}  {row['job']:<9}{row['status']:<8}{row['started_at']:<22}"
-            f"{duration:>9}  {summary[:110]}"
-        )
-    return 0
 
 
 def cmd_search(args: argparse.Namespace, settings: Settings) -> int:
@@ -153,33 +160,33 @@ def cmd_search(args: argparse.Namespace, settings: Settings) -> int:
         return EXIT_ERROR
     # Quoting each word keeps FTS5 from reading punctuation as query syntax.
     match = " ".join('"' + word.replace('"', "") + '"' for word in words)
-    conn = connect(settings.paths.db_file, read_only=True)
-    rows = conn.execute(
-        "SELECT d.id, s.name, d.label, d.doc_date, d.title, "
-        "snippet(documents_fts, 1, '[', ']', ' … ', 16) AS snippet "
-        "FROM documents_fts JOIN documents d ON d.id = documents_fts.rowid "
-        "JOIN sources s ON s.id = d.source_id "
-        "WHERE documents_fts MATCH ? ORDER BY rank LIMIT ?",
-        (match, args.limit),
-    ).fetchall()
-    for row in rows:
-        print(f"#{row['id']} {row['name']} [{row['label']}] {row['doc_date']}  {row['title']}")
-        print(f"    {' '.join(row['snippet'].split())}")
-    print(f"{len(rows)} result(s)")
-    return 0
+    with closing(connect(settings.paths.db_file, read_only=True)) as conn:
+        rows = conn.execute(
+            "SELECT d.id, s.name, d.label, d.doc_date, d.title, "
+            "snippet(documents_fts, 1, '[', ']', ' … ', 16) AS snippet "
+            "FROM documents_fts JOIN documents d ON d.id = documents_fts.rowid "
+            "JOIN sources s ON s.id = d.source_id "
+            "WHERE documents_fts MATCH ? ORDER BY rank LIMIT ?",
+            (match, args.limit),
+        ).fetchall()
+        for row in rows:
+            print(f"#{row['id']} {row['name']} [{row['label']}] {row['doc_date']}  {row['title']}")
+            print(f"    {' '.join(row['snippet'].split())}")
+        print(f"{len(rows)} result(s)")
+        return 0
 
 
 def cmd_schema(args: argparse.Namespace, settings: Settings) -> int:
     """Print the schema that the migrations produce (used to refresh db/schema.sql)."""
-    conn = sqlite3.connect(":memory:", isolation_level=None)
-    conn.row_factory = sqlite3.Row
-    migrate(conn)
-    header = (
-        "-- Generated by `shuru schema` from db/migrations/. Do not edit by hand.\n"
-        "-- A read-only overview of the whole database; the migrations are the source.\n\n"
-    )
-    print(header + dump_schema(conn), end="")
-    return 0
+    with closing(sqlite3.connect(":memory:", isolation_level=None)) as conn:
+        conn.row_factory = sqlite3.Row
+        migrate(conn)
+        header = (
+            "-- Generated by `shuru schema` from db/migrations/. Do not edit by hand.\n"
+            "-- A read-only overview of the whole database; the migrations are the source.\n\n"
+        )
+        print(header + dump_schema(conn), end="")
+        return 0
 
 
 # --- jobs ---------------------------------------------------------------------------------
@@ -290,25 +297,25 @@ def cmd_news(args: argparse.Namespace, settings: Settings) -> int:
 
 
 def cmd_drift(args: argparse.Namespace, settings: Settings) -> int:
-    conn = connect(settings.paths.db_file, read_only=True)
-    model_id = registry.active_model_id(conn)
-    if model_id is None:
-        print("no active model", file=sys.stderr)
-        return EXIT_ERROR
-    print(format_drift(drift_report(conn, model_id, settings.drift)))
-    print(f"\n{'day':<12}{'feed':<24}{'n':>6}{'mean conf':>11}{'agree':>8}  labels")
-    for row in conn.execute(
-        "SELECT d.day, f.name, d.n, d.conf_sum, d.n_expected, d.n_agree, d.label_counts "
-        "FROM drift_daily d JOIN news_feeds f ON f.id = d.feed_id "
-        "WHERE d.model_id = ? ORDER BY d.day DESC, f.name LIMIT ?",
-        (model_id, args.limit),
-    ):
-        agree = f"{row['n_agree'] / row['n_expected']:.2f}" if row["n_expected"] else "-"
-        print(
-            f"{row['day']:<12}{row['name']:<24}{row['n']:>6}{row['conf_sum'] / row['n']:>11.3f}"
-            f"{agree:>8}  {row['label_counts']}"
-        )
-    return 0
+    with closing(connect(settings.paths.db_file, read_only=True)) as conn:
+        model_id = registry.active_model_id(conn)
+        if model_id is None:
+            print("no active model", file=sys.stderr)
+            return EXIT_ERROR
+        print(format_drift(drift_report(conn, model_id, settings.drift)))
+        print(f"\n{'day':<12}{'feed':<24}{'n':>6}{'mean conf':>11}{'agree':>8}  labels")
+        for row in conn.execute(
+            "SELECT d.day, f.name, d.n, d.conf_sum, d.n_expected, d.n_agree, d.label_counts "
+            "FROM drift_daily d JOIN news_feeds f ON f.id = d.feed_id "
+            "WHERE d.model_id = ? ORDER BY d.day DESC, f.name LIMIT ?",
+            (model_id, args.limit),
+        ):
+            agree = f"{row['n_agree'] / row['n_expected']:.2f}" if row["n_expected"] else "-"
+            print(
+                f"{row['day']:<12}{row['name']:<24}{row['n']:>6}{row['conf_sum'] / row['n']:>11.3f}"
+                f"{agree:>8}  {row['label_counts']}"
+            )
+        return 0
 
 
 def cmd_health(args: argparse.Namespace, settings: Settings) -> int:
@@ -349,127 +356,193 @@ def cmd_reindex(args: argparse.Namespace, settings: Settings) -> int:
 
 
 def cmd_export(args: argparse.Namespace, settings: Settings) -> int:
-    conn = _open(settings)
-    model_id = registry.active_model_id(conn)
-    if (args.model_label or args.min_confidence > 0) and model_id is None:
-        print("filtering by model needs an active model", file=sys.stderr)
-        return EXIT_ERROR
-    if args.model_label or args.min_confidence > 0:
-        unscored = conn.execute(
-            "SELECT COUNT(*) FROM documents d WHERE NOT EXISTS ("
-            "SELECT 1 FROM doc_scores s WHERE s.document_id = d.id AND s.model_id = ?)",
-            (model_id,),
-        ).fetchone()[0]
-        if unscored:
-            print(
-                f"note: {unscored} document(s) have no score from model {model_id} and are "
-                "left out; run `shuru score` first to include them",
-                file=sys.stderr,
-            )
-    result = export_corpus(
-        conn,
-        settings.paths.dir("exports"),
-        label=args.label,
-        model_id=model_id,
-        model_label=args.model_label,
-        min_confidence=args.min_confidence,
-    )
-    print(f"{result.documents} document(s), {result.chars:,} characters")
-    print(f"data:     {result.path}")
-    print(f"manifest: {result.manifest_path}")
-    return 0
+    with closing(_open(settings)) as conn:
+        model_id = registry.active_model_id(conn)
+        if (args.model_label or args.min_confidence > 0) and model_id is None:
+            print("filtering by model needs an active model", file=sys.stderr)
+            return EXIT_ERROR
+        if args.model_label or args.min_confidence > 0:
+            unscored = conn.execute(
+                "SELECT COUNT(*) FROM documents d WHERE NOT EXISTS ("
+                "SELECT 1 FROM doc_scores s WHERE s.document_id = d.id AND s.model_id = ?)",
+                (model_id,),
+            ).fetchone()[0]
+            if unscored:
+                print(
+                    f"note: {unscored} document(s) have no score from model {model_id} and are "
+                    "left out; run `shuru score` first to include them",
+                    file=sys.stderr,
+                )
+        result = export_corpus(
+            conn,
+            settings.paths.dir("exports"),
+            label=args.label,
+            model_id=model_id,
+            model_label=args.model_label,
+            min_confidence=args.min_confidence,
+        )
+        print(f"{result.documents} document(s), {result.chars:,} characters")
+        print(f"data:     {result.path}")
+        print(f"manifest: {result.manifest_path}")
+        return 0
 
 
 # --- model registry -----------------------------------------------------------------------
 
 
 def cmd_model(args: argparse.Namespace, settings: Settings) -> int:
-    conn = _open(settings)
-    models_dir = settings.paths.dir("models")
-    if args.action == "list":
-        header = f"{'id':>4} {'active':<7}{'created (UTC)':<22}{'labels':<12}"
-        print(f"{header}{'date':>7}{'source':>8}  file")
-        for row in registry.list_models(conn):
-            splits = json.loads(row["metrics"]).get("splits", {})
-            by_date = splits.get("test_date", {}).get("accuracy")
-            by_source = splits.get("test_source", {}).get("accuracy")
+    with closing(_open(settings)) as conn:
+        models_dir = settings.paths.dir("models")
+        if args.action == "list":
+            header = f"{'id':>4} {'active':<7}{'created (UTC)':<22}{'labels':<12}"
+            print(f"{header}{'date':>7}{'source':>8}  file")
+            for row in registry.list_models(conn):
+                splits = json.loads(row["metrics"]).get("splits", {})
+                by_date = splits.get("test_date", {}).get("accuracy")
+                by_source = splits.get("test_source", {}).get("accuracy")
+                print(
+                    f"{row['id']:>4} {'yes' if row['is_active'] else '':<7}{row['created_at']:<22}"
+                    f"{','.join(json.loads(row['labels'])):<12}"
+                    f"{'-' if by_date is None else format(by_date, '.3f'):>7}"
+                    f"{'-' if by_source is None else format(by_source, '.3f'):>8}"
+                    f"  {row['file_name']}"
+                )
             print(
-                f"{row['id']:>4} {'yes' if row['is_active'] else '':<7}{row['created_at']:<22}"
-                f"{','.join(json.loads(row['labels'])):<12}"
-                f"{'-' if by_date is None else format(by_date, '.3f'):>7}"
-                f"{'-' if by_source is None else format(by_source, '.3f'):>8}  {row['file_name']}"
+                "\n'date' and 'source' are accuracy on the two test sets (see `shuru model show`)."
             )
-        print("\n'date' and 'source' are accuracy on the two test sets (see `shuru model show`).")
+            return 0
+        if args.action == "install":
+            model_id = registry.install(conn, Path(args.target), models_dir)
+            registry.activate(conn, model_id)
+            print(f"model {model_id} installed and activated")
+            return 0
+        model_id = int(args.target) if args.target else (registry.active_model_id(conn) or 0)
+        if args.action == "activate":
+            registry.activate(conn, model_id)
+            print(f"model {model_id} is now active")
+            return 0
+        model = registry.load_model(conn, model_id, models_dir)  # action == "show"
+        print(
+            json.dumps(model.metrics, ensure_ascii=False, indent=2)
+            if args.json
+            else format_report(model)
+        )
         return 0
-    if args.action == "install":
-        model_id = registry.install(conn, Path(args.target), models_dir)
-        registry.activate(conn, model_id)
-        print(f"model {model_id} installed and activated")
-        return 0
-    model_id = int(args.target) if args.target else (registry.active_model_id(conn) or 0)
-    if args.action == "activate":
-        registry.activate(conn, model_id)
-        print(f"model {model_id} is now active")
-        return 0
-    model = registry.load_model(conn, model_id, models_dir)  # action == "show"
-    print(
-        json.dumps(model.metrics, ensure_ascii=False, indent=2)
-        if args.json
-        else format_report(model)
-    )
-    return 0
 
 
 # --- hand labelling -----------------------------------------------------------------------
 
 
 def cmd_label(args: argparse.Namespace, settings: Settings) -> int:
-    conn = _open(settings)
-    if args.action == "export":
-        out = (
-            Path(args.target)
-            if args.target
-            else (settings.paths.dir("labelling") / f"to-label-{utc_now()[:10]}.tsv")
-        )
-        count = export_sheet(conn, out, args.limit)
-        print(f"{count} headline(s) written to {out}")
-        print(f"Fill in the 'label' column ({', '.join(sorted(known_labels(conn)))} or skip),")
-        print(f"then run: shuru label apply {out}")
-        return 0
-    if args.action == "apply":
-        if not args.target:
-            print("usage: shuru label apply FILE", file=sys.stderr)
-            return EXIT_ERROR
-        result = apply_sheet(conn, Path(args.target), known_labels(conn), args.annotator)
-        print(
-            f"{result.applied} label(s) stored, {result.skipped} skipped, {result.blank} left blank"
-        )
-        for error in result.errors:
-            print(f"  not applied: {error}", file=sys.stderr)
-        return EXIT_ERROR if result.errors else 0
-    report = label_report(conn, registry.active_model_id(conn))  # action == "report"
-    if args.json:
-        print(json.dumps(report, ensure_ascii=False, indent=2))
-        return 0
-    print(f"hand-labelled headlines: {report['n_labelled']} {report['by_label']}")
-    print(f"waiting in the queue:    {report['pending']}")
-    for key, title in (
-        ("distant_vs_human", "feed's expected label vs hand label (how noisy are distant labels?)"),
-        ("model_vs_human", "model vs hand label (measured on the model's least certain headlines)"),
-    ):
-        scores = report.get(key, {})
-        if scores.get("n"):
-            print(
-                f"{title}:\n  n={scores['n']} accuracy={scores['accuracy']:.3f} "
-                f"macro-F1={scores['macro_f1']:.3f}"
+    with closing(_open(settings)) as conn:
+        if args.action == "export":
+            out = (
+                Path(args.target)
+                if args.target
+                else (settings.paths.dir("labelling") / f"to-label-{utc_now()[:10]}.tsv")
             )
-    return 0
+            count = export_sheet(conn, out, args.limit)
+            print(f"{count} headline(s) written to {out}")
+            print(f"Fill in the 'label' column ({', '.join(sorted(known_labels(conn)))} or skip),")
+            print(f"then run: shuru label apply {out}")
+            return 0
+        if args.action == "apply":
+            if not args.target:
+                print("usage: shuru label apply FILE", file=sys.stderr)
+                return EXIT_ERROR
+            result = apply_sheet(conn, Path(args.target), known_labels(conn), args.annotator)
+            print(
+                f"{result.applied} label(s) stored, {result.skipped} skipped, "
+                f"{result.blank} left blank"
+            )
+            for error in result.errors:
+                print(f"  not applied: {error}", file=sys.stderr)
+            return EXIT_ERROR if result.errors else 0
+        report = label_report(conn, registry.active_model_id(conn))  # action == "report"
+        if args.json:
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+            return 0
+        print(f"hand-labelled headlines: {report['n_labelled']} {report['by_label']}")
+        print(f"waiting in the queue:    {report['pending']}")
+        for key, title in (
+            (
+                "distant_vs_human",
+                "feed's expected label vs hand label (how noisy are distant labels?)",
+            ),
+            (
+                "model_vs_human",
+                "model vs hand label (measured on the model's least certain headlines)",
+            ),
+        ):
+            scores = report.get(key, {})
+            if scores.get("n"):
+                print(
+                    f"{title}:\n  n={scores['n']} accuracy={scores['accuracy']:.3f} "
+                    f"macro-F1={scores['macro_f1']:.3f}"
+                )
+        return 0
 
 
 def cmd_alert(args: argparse.Namespace, settings: Settings) -> int:
     """Send one alert. Used by systemd when a unit fails outside Python (for example OOM)."""
     sent = Notifier.from_config(settings.notify).send(args.title, args.message, priority=4)
     return 0 if sent or not settings.notify.topic else EXIT_ERROR
+
+
+# --- finding open datasets ----------------------------------------------------------------
+
+
+def cmd_find(args: argparse.Namespace, settings: Settings) -> int:
+    """Search open dataset catalogues. No words: the interactive menu."""
+    if hasattr(sys.stdout, "reconfigure"):  # a Windows console may not be UTF-8
+        sys.stdout.reconfigure(errors="replace")
+    apis = load_apis(settings.config_dir)
+    if args.api:
+        unknown = sorted(set(args.api) - {api.name for api in apis})
+        if unknown:
+            print(f"unknown API(s): {', '.join(unknown)}", file=sys.stderr)
+            print(f"configured: {', '.join(api.name for api in apis)}", file=sys.stderr)
+            return EXIT_ERROR
+        apis = [api for api in apis if api.name in args.api]
+    if args.list_apis:
+        for api in apis:
+            state = "" if api.enabled else " (disabled)"
+            print(f"{api.name:<14}{api.description}{state}")
+        return 0
+    with ApiClient(settings.http) as client:
+        query = " ".join(args.query)
+        if not query:
+            if not sys.stdin.isatty():
+                print("the menu needs a terminal; give search words instead", file=sys.stderr)
+                return EXIT_ERROR
+            return FinderMenu(settings, apis, client).run()
+        searcher = Searcher(client, os.environ)
+        chosen = [api for api in apis if api.enabled or args.api]
+        results: list[dict[str, str]] = []
+        failed = 0
+        for api in chosen:
+            try:
+                page = searcher.search(api, query, 1)
+                for number in range(2, args.page + 1):
+                    if not page.has_next:
+                        break
+                    page = searcher.search(api, query, number)
+            except ApiError as exc:
+                failed += 1
+                print(f"{api.name}: {exc}", file=sys.stderr)
+                continue
+            if args.json:
+                results += [hit.to_json() for hit in page.hits]
+                continue
+            total = f"{page.total:,} results" if page.total is not None else "results"
+            print(f"\n== {api.name}: {total}, page {page.number}")
+            for index, hit in enumerate(page.hits[: args.limit], start=1):
+                print("\n".join(hit_lines(index, hit)))
+                if hit.link:
+                    print(f"      {hit.link}")
+        if args.json:
+            print(json.dumps(results, ensure_ascii=False, indent=2))
+        return EXIT_ERROR if failed == len(chosen) else 0
 
 
 # --- argument parsing ---------------------------------------------------------------------
@@ -547,6 +620,14 @@ def build_parser() -> argparse.ArgumentParser:
     sub = add("runs", cmd_runs, "show recent job runs, or one run in detail")
     sub.add_argument("--limit", type=int, default=20)
     sub.add_argument("--id", type=int, help="show metrics and step timings of one run")
+
+    sub = add("find", cmd_find, "search open dataset catalogues (no words: interactive menu)")
+    sub.add_argument("query", nargs="*", help="search words; leave out for the menu")
+    sub.add_argument("--api", action="append", metavar="NAME", help="only this API")
+    sub.add_argument("--page", type=int, default=1, help="results page (one-shot search)")
+    sub.add_argument("--limit", type=int, default=10, help="results shown per API")
+    sub.add_argument("--json", action="store_true", help="print results as JSON")
+    sub.add_argument("--list-apis", action="store_true", help="list the configured APIs")
 
     add("schema", cmd_schema, "print the database schema built by the migrations")
 

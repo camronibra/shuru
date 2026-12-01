@@ -32,6 +32,8 @@ config/*.local.toml
 .env.*
 !.env.example
 .envrc
+credentials/
+mdc.json
 *.pem
 *.key
 id_rsa*

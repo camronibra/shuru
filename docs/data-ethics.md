@@ -32,7 +32,13 @@ follows, and the ones it cannot follow for you.
   jurisdiction.
 - **Datasets** (`kind = "file"`): keep the dataset's licence, attribution requirements and
   version in `licence`. Some, for example on Mozilla Data Collective, are free to use but
-  come with specific terms per dataset.
+  come with specific terms per dataset. `shuru find` copies the licence a catalogue
+  reports into the source it creates, but catalogues get this wrong sometimes, so read the
+  dataset page anyway. Watch for "NC" (non-commercial) licences if the work might ever be
+  used commercially.
+- **API keys are personal.** Don't share a key, put it in a config file or commit it.
+  `shuru find` keeps the Mozilla key outside the repository; log out from the menu to
+  delete it.
 - **Personal data.** News text names people. Do not build anything from the corpus that
   profiles individuals, and delete documents if someone asks you to.
 

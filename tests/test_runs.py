@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import sys
 from pathlib import Path
 
 import pytest
@@ -74,6 +75,7 @@ def test_run_left_running_by_a_killed_process_is_closed_by_the_next(
     assert rows[2]["status"] == "ok"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="job lock uses fcntl.flock (POSIX only)")
 def test_job_lock_keeps_a_second_job_out(tmp_path: Path) -> None:
     lock = tmp_path / "db" / "jobs.lock"
     with job_lock(lock), pytest.raises(JobBusyError), job_lock(lock, timeout_s=0):

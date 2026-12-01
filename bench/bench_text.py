@@ -31,7 +31,6 @@ import contextlib
 import json
 import platform
 import random
-import resource
 import statistics
 import sys
 import time
@@ -49,6 +48,11 @@ from lab.model.train import fit
 from lab.text.dedup import MinHasher
 from lab.text.normalise import fold, normalise
 from lab.text.tokenise import tokenise
+
+try:
+    import resource
+except ImportError:  # Windows: no getrusage, so peak memory is not reported
+    resource = None  # type: ignore[assignment]
 
 REPEATS = 5
 
@@ -148,7 +152,11 @@ def run(n_docs: int, seed: int) -> dict[str, Any]:
         "ingest_cpu_ms_per_doc": round(per_doc_ingest, 3),
         "polite_delay_ms": delay_ms,
         "cpu_share_of_one_site": round(per_doc_ingest / (per_doc_ingest + delay_ms), 4),
-        "peak_rss_mb": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1),
+        "peak_rss_mb": (
+            None
+            if resource is None
+            else round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1)
+        ),
     }
 
 
@@ -169,7 +177,7 @@ def report(result: dict[str, Any]) -> str:
         f"polite delay per request to one site:        {result['polite_delay_ms']:.0f} ms",
         f"CPU is {result['cpu_share_of_one_site']:.2%} of the time one site's crawl takes",
         f"one core keeps up with about {result['polite_delay_ms'] / cpu:.0f} sites crawled at once",
-        f"peak memory: {result['peak_rss_mb']} MB",
+        f"peak memory: {result['peak_rss_mb'] or 'n/a'} MB",
     ]
     return "\n".join(lines)
 

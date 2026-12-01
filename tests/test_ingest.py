@@ -128,7 +128,10 @@ def test_near_duplicates_are_detected(
         {"text": "\n".join(edited), "url": "https://y.test/1"},
         {"text": synth.make_document(rng, style), "url": "https://z.test/1"},
     ]
-    data.write_text("\n".join(json.dumps(line, ensure_ascii=False) for line in lines) + "\n")
+    data.write_text(
+        "\n".join(json.dumps(line, ensure_ascii=False) for line in lines) + "\n",
+        encoding="utf-8",
+    )
     source = Source("dump", "file", "prs", (str(data),))
     with run(conn, "ingest") as current:
         run_ingest(settings, [source], conn, current)
